@@ -1,0 +1,38 @@
+buildscript {
+    ext {
+        kotlinVersion           = "2.1.0"
+        agpVersion              = "8.9.1"
+        compileSdkVersion       = 36
+        targetSdkVersion        = 35
+        minSdkVersion           = 26
+        googlesServicesVersion  = "4.4.2"
+    }
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath "com.android.tools.build:gradle:${agpVersion}"
+        classpath "com.google.gms:google-services:${googlesServicesVersion}"
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.buildDir = '../build'
+subprojects {
+    project.buildDir = "${rootProject.buildDir}/${project.name}"
+}
+subprojects {
+    project.evaluationDependsOn(':app')
+}
+
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}
