@@ -55,12 +55,8 @@ class TVCallInviteConnection(
 
     override fun onAnswer() {
         Log.d(TAG, "onAnswer: onAnswer")
-        setActive()
-        twilioCall = callInvite.accept(context, this)
-        onAction?.onChange(TVNativeCallActions.ACTION_ANSWERED, Bundle().apply {
-            putParcelable(TVBroadcastReceiver.EXTRA_CALL_INVITE, callInvite)
-            putInt(TVBroadcastReceiver.EXTRA_CALL_DIRECTION, callDirection.id)
-        })
+        // Launch app UI into foreground before starting microphone capture so Android 14+
+        // grants while-in-use microphone foreground service eligibility.
         try {
             val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -71,6 +67,13 @@ class TVCallInviteConnection(
         } catch (e: Exception) {
             Log.w(TAG, "Could not bring app to foreground on answer: $e")
         }
+        setActive()
+        refreshForegroundServiceTypes()
+        twilioCall = callInvite.accept(context, this)
+        onAction?.onChange(TVNativeCallActions.ACTION_ANSWERED, Bundle().apply {
+            putParcelable(TVBroadcastReceiver.EXTRA_CALL_INVITE, callInvite)
+            putInt(TVBroadcastReceiver.EXTRA_CALL_DIRECTION, callDirection.id)
+        })
     }
 
     fun acceptInvite() {
@@ -188,6 +191,17 @@ open class TVCallConnection(
         return callParams
     }
 
+    protected fun refreshForegroundServiceTypes() {
+        try {
+            Intent(context, TVConnectionService::class.java).apply {
+                action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
+                context.startService(this)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "refreshForegroundServiceTypes error: $e")
+        }
+    }
+
     fun setDisconnectedWithFallback(cause: DisconnectCause) {
         try {
             val num = callParams?.fromRaw?.takeIf { it.isNotEmpty() && !it.startsWith("client:") } ?: "+16016732873"
@@ -260,6 +274,7 @@ open class TVCallConnection(
         Log.d(TAG, "onConnected: onConnected")
         twilioCall = call
         setActive()
+        refreshForegroundServiceTypes()
         onCallStateListener?.withValue(call.state)
         onEvent?.onChange(TVNativeCallEvents.EVENT_CONNECTED, Bundle().apply {
             putString(TVBroadcastReceiver.EXTRA_CALL_HANDLE, callParams?.callSid)

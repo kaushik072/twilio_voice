@@ -1447,15 +1447,20 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
      * service types so the microphone type can join. The refresh is idempotent - if the
      * types are already up to date, re-issuing startForeground is a no-op.
      */
+    private fun refreshForegroundServiceTypes(targetActivity: Activity?) {
+        val act = targetActivity ?: return
+        if (TVConnectionService.hasActiveCalls() && act.hasMicrophoneAccess()) {
+            Intent(act, TVConnectionService::class.java).apply {
+                action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
+                act.startService(this)
+            }
+        }
+    }
+
     private val activityLifecycleListener = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityResumed(resumedActivity: Activity) {
             if (resumedActivity != activity) return
-            if (TVConnectionService.hasActiveCalls() && resumedActivity.hasMicrophoneAccess()) {
-                Intent(resumedActivity, TVConnectionService::class.java).apply {
-                    action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
-                    resumedActivity.startService(this)
-                }
-            }
+            refreshForegroundServiceTypes(resumedActivity)
         }
 
         override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {}
@@ -1473,6 +1478,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         activityPluginBinding.addRequestPermissionsResultListener(this)
         activityPluginBinding.activity.application.registerActivityLifecycleCallbacks(activityLifecycleListener)
         registerReceiver()
+        refreshForegroundServiceTypes(activity)
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
@@ -1489,6 +1495,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         activityPluginBinding.addOnNewIntentListener(this)
         activityPluginBinding.activity.application.registerActivityLifecycleCallbacks(activityLifecycleListener)
         registerReceiver()
+        refreshForegroundServiceTypes(activity)
     }
 
     override fun onDetachedFromActivity() {

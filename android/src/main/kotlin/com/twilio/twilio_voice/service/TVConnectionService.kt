@@ -278,7 +278,7 @@ class TVConnectionService : ConnectionService() {
                 }
 
                 ACTION_CANCEL_CALL_INVITE -> {
-                    tryStartForegroundService()
+                    tryStartForegroundService(includeMicrophone = false)
 
                     // Load CancelledCallInvite class loader
                     // See: https://github.com/twilio/voice-quickstart-android/issues/561#issuecomment-1678613170
@@ -317,7 +317,7 @@ class TVConnectionService : ConnectionService() {
                 }
 
                 ACTION_INCOMING_CALL -> {
-                    tryStartForegroundService()
+                    tryStartForegroundService(includeMicrophone = false)
 
                     // Load CallInvite class loader & get callInvite
                     val callInvite = it.getParcelableExtraSafe<CallInvite>(EXTRA_INCOMING_CALL_INVITE) ?: run {
@@ -395,6 +395,7 @@ class TVConnectionService : ConnectionService() {
 
                     if(connection is TVCallInviteConnection) {
                         connection.acceptInvite()
+                        tryStartForegroundService(includeMicrophone = true)
                     } else {
                         Log.e(TAG, "onStartCommand: [ACTION_ANSWER] could not find connection for callHandle: $callHandle")
                     }
@@ -627,7 +628,7 @@ class TVConnectionService : ConnectionService() {
         applyParameters(connection, callParams)
         connection.setRinging()
 
-        tryStartForegroundService()
+        tryStartForegroundService(includeMicrophone = false)
         return connection
     }
 
@@ -891,31 +892,30 @@ class TVConnectionService : ConnectionService() {
     }
 
     /// Source: https://github.com/react-native-webrtc/react-native-callkeep/blob/master/android/src/main/java/io/wazo/callkeep/VoiceConnectionService.java#L295
-    private fun tryStartForegroundService() {
+    private fun tryStartForegroundService(includeMicrophone: Boolean = true) {
         val notification = createNotification()
-        Log.d(TAG, "[VoiceConnectionService] Starting foreground service")
+        Log.d(TAG, "[VoiceConnectionService] Starting foreground service (includeMicrophone=$includeMicrophone)")
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // phoneCall: the correct type for a ConnectionService-managed call. Its
-                // prerequisite (MANAGE_OWN_CALLS) is a manifest permission, so the service
-                // can always start with this type - including from the background on an
-                // incoming FCM push, where a microphone-typed start is restricted.
+                // phoneCall: valid during background FCM push (only requires MANAGE_OWN_CALLS).
                 var serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
-                // microphone: keeps mic access alive while the app is backgrounded mid-call
-                // (Android 11+ while-in-use restrictions). Only added when:
-                //  - RECORD_AUDIO is already granted (starting a microphone-typed FGS without
-                //    it throws a SecurityException on Android 14+), and
-                //  - the FOREGROUND_SERVICE_MICROPHONE permission is present in the merged
-                //    manifest (API 34+). Apps that prefer a phoneCall-only foreground service
-                //    (e.g. to avoid the Play Console microphone FGS declaration) can remove it
-                //    with: <uses-permission android:name=
-                //    "android.permission.FOREGROUND_SERVICE_MICROPHONE" tools:node="remove"/>
                 val hasFgsMicPermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
                         checkPermission(android.Manifest.permission.FOREGROUND_SERVICE_MICROPHONE)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicrophoneAccess() && hasFgsMicPermission) {
+                if (includeMicrophone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicrophoneAccess() && hasFgsMicPermission) {
                     serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
-                startForeground(FOREGROUND_NOTIFICATION_ID, notification, serviceTypes)
+                try {
+                    startForeground(FOREGROUND_NOTIFICATION_ID, notification, serviceTypes)
+                } catch (secErr: Exception) {
+                    if (serviceTypes != ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) {
+                        // Android 14+ throws SecurityException starting microphone FGS from background;
+                        // fall back to phoneCall type so the foreground service stays alive.
+                        Log.w(TAG, "[VoiceConnectionService] Retrying foreground service with PHONE_CALL only: $secErr")
+                        startForeground(FOREGROUND_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                    } else {
+                        throw secErr
+                    }
+                }
             } else {
                 startForeground(FOREGROUND_NOTIFICATION_ID, notification)
             }
