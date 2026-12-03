@@ -1447,12 +1447,28 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
      * service types so the microphone type can join. The refresh is idempotent - if the
      * types are already up to date, re-issuing startForeground is a no-op.
      */
+    private fun updateCallWindowLockscreenFlags(targetActivity: Activity?, enabled: Boolean) {
+        val act = targetActivity ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            try {
+                act.setShowWhenLocked(enabled)
+                act.setTurnScreenOn(enabled)
+            } catch (e: Exception) {
+                Log.w(TAG, "updateCallWindowLockscreenFlags error: $e")
+            }
+        }
+    }
+
     private fun refreshForegroundServiceTypes(targetActivity: Activity?) {
         val act = targetActivity ?: return
-        if (TVConnectionService.hasActiveCalls() && act.hasMicrophoneAccess()) {
-            Intent(act, TVConnectionService::class.java).apply {
-                action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
-                act.startService(this)
+        val hasCalls = TVConnectionService.hasActiveCalls()
+        updateCallWindowLockscreenFlags(act, hasCalls)
+        if (hasCalls && act.hasMicrophoneAccess()) {
+            if (!TVConnectionService.ensureMicrophoneForegroundNow()) {
+                Intent(act, TVConnectionService::class.java).apply {
+                    action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
+                    act.startService(this)
+                }
             }
         }
     }
@@ -1464,7 +1480,10 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         }
 
         override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {}
-        override fun onActivityStarted(a: Activity) {}
+        override fun onActivityStarted(a: Activity) {
+            if (a != activity) return
+            refreshForegroundServiceTypes(a)
+        }
         override fun onActivityPaused(a: Activity) {}
         override fun onActivityStopped(a: Activity) {}
         override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
@@ -1914,6 +1933,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
                     }
 //                callSid = null
                 Log.d(TAG, "handleBroadcastIntent: Call Ended $callHandle")
+                updateCallWindowLockscreenFlags(activity, TVConnectionService.hasActiveCalls())
                 logEvent("", "Call Ended")
             }
 

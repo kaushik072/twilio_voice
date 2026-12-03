@@ -4,9 +4,13 @@
 
 package com.twilio.twilio_voice.service
 
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.telecom.CallAudioState
 import android.telecom.Connection
@@ -42,6 +46,8 @@ class TVCallInviteConnection(
     override val TAG = "VoipCallInviteConnection"
     private val callInvite: CallInvite
     override val callDirection = CallDirection.INCOMING
+    private var isAcceptDispatched = false
+    private var isAcceptCompleted = false
 
     init {
         callInvite = ci
@@ -55,20 +61,89 @@ class TVCallInviteConnection(
 
     override fun onAnswer() {
         Log.d(TAG, "onAnswer: onAnswer")
-        // Launch app UI into foreground before starting microphone capture so Android 14+
-        // grants while-in-use microphone foreground service eligibility.
+        if (isAcceptDispatched || isConnectionTerminated) {
+            Log.d(TAG, "onAnswer: ignored (dispatched=$isAcceptDispatched, terminated=$isConnectionTerminated)")
+            return
+        }
+        isAcceptDispatched = true
+        setActive()
+
+        // Try promoting foreground service synchronously first while Telecom's answer binder
+        // call is active, and also bring MainActivity to the foreground using BAL-allowed PendingIntent
+        // so Android 14+ grants while-in-use microphone eligibility if FGS promotion threw SecurityException.
+        val micFgsActive = TVConnectionService.ensureMicrophoneForegroundNow()
+        launchAppToForeground()
+
+        if (micFgsActive) {
+            completeAccept()
+        } else {
+            Log.d(TAG, "onAnswer: waiting for MainActivity/microphone FGS before calling callInvite.accept()")
+            TVConnectionService.runWhenMicrophoneForegroundReady(1500L) {
+                completeAccept()
+            }
+        }
+    }
+
+    private fun launchAppToForeground() {
         try {
             val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            if (launchIntent != null) {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                )
+            } ?: return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = PendingIntent.getActivity(
+                    context,
+                    0,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val options = ActivityOptions.makeBasic().apply {
+                    @Suppress("DEPRECATION")
+                    setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                }
+                pendingIntent.send(context, 0, null, null, null, null, options.toBundle())
+            } else {
                 context.startActivity(launchIntent)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not bring app to foreground on answer: $e")
+            Log.w(TAG, "Could not bring app to foreground via PendingIntent, trying startActivity fallback: $e")
+            try {
+                context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    context.startActivity(this)
+                }
+            } catch (fallbackErr: Exception) {
+                Log.w(TAG, "Fallback startActivity also failed: $fallbackErr")
+            }
         }
-        setActive()
-        refreshForegroundServiceTypes()
+    }
+
+    private fun completeAccept() {
+        if (isConnectionTerminated || isAcceptCompleted) {
+            Log.d(TAG, "completeAccept: skipped (terminated=$isConnectionTerminated, completed=$isAcceptCompleted)")
+            return
+        }
+        isAcceptCompleted = true
+        try {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (audioManager != null) {
+                if (audioManager.isMicrophoneMute) {
+                    audioManager.isMicrophoneMute = false
+                }
+                if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioManager pre-accept setup error: $e")
+        }
+        TVConnectionService.ensureMicrophoneForegroundNow()
         twilioCall = callInvite.accept(context, this)
         onAction?.onChange(TVNativeCallActions.ACTION_ANSWERED, Bundle().apply {
             putParcelable(TVBroadcastReceiver.EXTRA_CALL_INVITE, callInvite)
@@ -88,6 +163,7 @@ class TVCallInviteConnection(
 
     override fun onReject() {
         Log.d(TAG, "onReject: onReject")
+        isConnectionTerminated = true
         super.onReject()
         callInvite.reject(context)
         // if the call was answered, then immediately rejected/ended, we need to disconnect the call also
@@ -112,6 +188,7 @@ class TVCallInviteConnection(
      */
     fun reportMissedCall() {
         Log.i(TAG, "reportMissedCall: incoming invite cancelled by remote party before answer")
+        isConnectionTerminated = true
         twilioCall?.disconnect()
         // Always emit EVENT_MISSED -> CallEvent.missedCall (parity with iOS, which always sends
         // "Missed Call" and gates only the OS notification). The showNotifications setting controls
@@ -157,6 +234,7 @@ open class TVCallConnection(
     private var onCallStateListener: CompletionHandler<Call.State>? = null
     open val callDirection = CallDirection.OUTGOING
     private var callParams: TVParameters? = null
+    protected var isConnectionTerminated: Boolean = false
 
     init {
         context = ctx
@@ -193,6 +271,9 @@ open class TVCallConnection(
 
     protected fun refreshForegroundServiceTypes() {
         try {
+            if (TVConnectionService.ensureMicrophoneForegroundNow()) {
+                return
+            }
             Intent(context, TVConnectionService::class.java).apply {
                 action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
                 context.startService(this)
@@ -362,6 +443,7 @@ open class TVCallConnection(
     override fun onDisconnected(call: Call, reason: CallException?) {
         // TODO run below only if we did NOT ended call i.e. remove disconnect from other client
         Log.d(TAG, "onDisconnected: onDisconnected, reason: ${reason?.message}.\nException: ${reason.toString()}")
+        isConnectionTerminated = true
         twilioCall = null
         onCallStateListener?.withValue(call.state)
         onEvent?.onChange(TVNativeCallEvents.EVENT_DISCONNECTED_REMOTE, Bundle().apply {
@@ -376,6 +458,7 @@ open class TVCallConnection(
     override fun onAbort() {
         super.onAbort()
         Log.i(TAG, "onAbort: onAbort")
+        isConnectionTerminated = true
         twilioCall?.disconnect()
         setDisconnectedWithFallback(DisconnectCause(DisconnectCause.CANCELED))
         onAction?.onChange(TVNativeCallActions.ACTION_ABORT, null)
@@ -386,6 +469,7 @@ open class TVCallConnection(
     override fun onDisconnect() {
         super.onDisconnect()
         Log.i(TAG, "onDisconnect: onDisconnect")
+        isConnectionTerminated = true
         twilioCall?.disconnect()
         setDisconnectedWithFallback(DisconnectCause(DisconnectCause.LOCAL))
         this.onDisconnected?.withValue(DisconnectCause(DisconnectCause.LOCAL))

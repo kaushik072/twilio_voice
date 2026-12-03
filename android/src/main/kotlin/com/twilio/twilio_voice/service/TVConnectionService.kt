@@ -11,6 +11,8 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.telecom.*
 import android.util.Log
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
@@ -46,6 +48,76 @@ class TVConnectionService : ConnectionService() {
         val TAG = "TwilioVoiceConnectionService"
 
         val activeConnections = HashMap<String, TVCallConnection>()
+
+        @Volatile
+        private var activeServiceInstance: TVConnectionService? = null
+
+        @Volatile
+        var isMicrophoneForegroundActive: Boolean = false
+            private set
+
+        private val microphoneReadyCallbacks = ArrayList<() -> Unit>()
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        /**
+         * Attempts to synchronously promote the running foreground service to include
+         * [ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE]. Returns true only when the
+         * foreground service is active with microphone capture enabled.
+         */
+        fun ensureMicrophoneForegroundNow(): Boolean {
+            val service = activeServiceInstance ?: return false
+            return service.tryStartForegroundService(includeMicrophone = true)
+        }
+
+        /**
+         * Called when the host Activity resumes/attaches so an active incoming call waiting for
+         * while-in-use microphone foreground service eligibility can upgrade immediately.
+         */
+        fun notifyActivityResumedForCalls() {
+            if (hasActiveCalls()) {
+                ensureMicrophoneForegroundNow()
+            }
+        }
+
+        /**
+         * Runs [action] on the main thread as soon as [ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE]
+         * is active on the service, or after [timeoutMs] as a safety fallback so answering never hangs.
+         */
+        fun runWhenMicrophoneForegroundReady(timeoutMs: Long = 1500L, action: () -> Unit) {
+            if (ensureMicrophoneForegroundNow()) {
+                action()
+                return
+            }
+
+            var completed = false
+            lateinit var timeoutRunnable: Runnable
+            val callback = {
+                if (!completed) {
+                    completed = true
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    action()
+                }
+            }
+            timeoutRunnable = Runnable {
+                if (!completed) {
+                    completed = true
+                    microphoneReadyCallbacks.remove(callback)
+                    ensureMicrophoneForegroundNow()
+                    Log.w(TAG, "Timed out waiting ${timeoutMs}ms for microphone FGS; proceeding with accept (micFgs=$isMicrophoneForegroundActive)")
+                    action()
+                }
+            }
+
+            microphoneReadyCallbacks.add(callback)
+            mainHandler.postDelayed(timeoutRunnable, timeoutMs)
+        }
+
+        private fun dispatchMicrophoneReadyCallbacks() {
+            if (microphoneReadyCallbacks.isEmpty()) return
+            val callbacks = ArrayList(microphoneReadyCallbacks)
+            microphoneReadyCallbacks.clear()
+            callbacks.forEach { it.invoke() }
+        }
 
         /**
          * Pending [CallInvite]s awaiting a Connection, mapped to Call SID. CallInvites are accepted
@@ -246,6 +318,20 @@ class TVConnectionService : ConnectionService() {
     }
 
 
+    override fun onCreate() {
+        super.onCreate()
+        activeServiceInstance = this
+    }
+
+    override fun onDestroy() {
+        if (activeServiceInstance === this) {
+            activeServiceInstance = null
+        }
+        isMicrophoneForegroundActive = false
+        microphoneReadyCallbacks.clear()
+        super.onDestroy()
+    }
+
     private fun stopSelfSafe(): Boolean {
         if (!hasActiveCalls()) {
             stopSelf()
@@ -394,8 +480,8 @@ class TVConnectionService : ConnectionService() {
                     }
 
                     if(connection is TVCallInviteConnection) {
-                        connection.acceptInvite()
                         tryStartForegroundService(includeMicrophone = true)
+                        connection.acceptInvite()
                     } else {
                         Log.e(TAG, "onStartCommand: [ACTION_ANSWER] could not find connection for callHandle: $callHandle")
                     }
@@ -892,9 +978,10 @@ class TVConnectionService : ConnectionService() {
     }
 
     /// Source: https://github.com/react-native-webrtc/react-native-callkeep/blob/master/android/src/main/java/io/wazo/callkeep/VoiceConnectionService.java#L295
-    private fun tryStartForegroundService(includeMicrophone: Boolean = true) {
+    private fun tryStartForegroundService(includeMicrophone: Boolean = true): Boolean {
         val notification = createNotification()
         Log.d(TAG, "[VoiceConnectionService] Starting foreground service (includeMicrophone=$includeMicrophone)")
+        var micActive = false
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // phoneCall: valid during background FCM push (only requires MANAGE_OWN_CALLS).
@@ -906,27 +993,38 @@ class TVConnectionService : ConnectionService() {
                 }
                 try {
                     startForeground(FOREGROUND_NOTIFICATION_ID, notification, serviceTypes)
+                    micActive = (serviceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
                 } catch (secErr: Exception) {
                     if (serviceTypes != ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) {
                         // Android 14+ throws SecurityException starting microphone FGS from background;
                         // fall back to phoneCall type so the foreground service stays alive.
                         Log.w(TAG, "[VoiceConnectionService] Retrying foreground service with PHONE_CALL only: $secErr")
                         startForeground(FOREGROUND_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                        micActive = false
                     } else {
                         throw secErr
                     }
                 }
             } else {
                 startForeground(FOREGROUND_NOTIFICATION_ID, notification)
+                micActive = includeMicrophone
             }
         } catch (e: Exception) {
+            micActive = false
             Log.w(TAG, "[VoiceConnectionService] Can't start foreground service : $e")
         }
+        isMicrophoneForegroundActive = micActive
+        if (micActive) {
+            dispatchMicrophoneReadyCallbacks()
+        }
+        return micActive
     }
 
     /// Source: https://github.com/react-native-webrtc/react-native-callkeep/blob/master/android/src/main/java/io/wazo/callkeep/VoiceConnectionService.java#L352C5-L377C6
     private fun stopForegroundService() {
         Log.d(TAG, "[VoiceConnectionService] stopForegroundService")
+        isMicrophoneForegroundActive = false
+        microphoneReadyCallbacks.clear()
         try {
             // STOP_FOREGROUND_REMOVE is a flags value; previously the notification id (100)
             // was passed here, which is not a valid flag.
