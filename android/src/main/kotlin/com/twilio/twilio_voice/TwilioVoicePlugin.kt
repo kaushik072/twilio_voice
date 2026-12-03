@@ -1507,6 +1507,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
     private val activityLifecycleListener = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityResumed(resumedActivity: Activity) {
             if (resumedActivity != activity) return
+            TVConnectionService.setHostActivityResumed(true)
             refreshForegroundServiceTypes(resumedActivity)
         }
 
@@ -1515,7 +1516,10 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
             if (a != activity) return
             refreshForegroundServiceTypes(a)
         }
-        override fun onActivityPaused(a: Activity) {}
+        override fun onActivityPaused(a: Activity) {
+            if (a != activity) return
+            TVConnectionService.setHostActivityResumed(false)
+        }
         override fun onActivityStopped(a: Activity) {}
         override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
         override fun onActivityDestroyed(a: Activity) {}
@@ -1541,6 +1545,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
 
     override fun onDetachedFromActivityForConfigChanges() {
         Log.d(TAG, "onDetachedFromActivityForConfigChanges")
+        TVConnectionService.setHostActivityResumed(false)
         clearPendingPermissions()
         unregisterReceiver()
         activity?.application?.unregisterActivityLifecycleCallbacks(activityLifecycleListener)
@@ -1559,6 +1564,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
 
     override fun onDetachedFromActivity() {
         Log.d(TAG, "onDetachedFromActivity")
+        TVConnectionService.setHostActivityResumed(false)
         clearPendingPermissions()
         unregisterReceiver()
         activity?.application?.unregisterActivityLifecycleCallbacks(activityLifecycleListener)

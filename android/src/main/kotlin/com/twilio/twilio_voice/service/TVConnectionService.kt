@@ -56,8 +56,25 @@ class TVConnectionService : ConnectionService() {
         var isMicrophoneForegroundActive: Boolean = false
             private set
 
-        private val microphoneReadyCallbacks = ArrayList<() -> Unit>()
+        @Volatile
+        var isHostActivityResumed: Boolean = false
+            private set
+
+        private const val ANSWER_LAUNCH_NOTIFICATION_ID: Int = 101
+
+        private val readyToAcceptCallbacks = ArrayList<() -> Unit>()
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun setHostActivityResumed(resumed: Boolean) {
+            isHostActivityResumed = resumed
+            if (resumed) {
+                activeServiceInstance?.cancelAnswerLaunchNotification()
+                if (hasActiveCalls()) {
+                    ensureMicrophoneForegroundNow()
+                }
+                dispatchReadyToAcceptCallbacksIfEligible()
+            }
+        }
 
         /**
          * Attempts to synchronously promote the running foreground service to include
@@ -74,17 +91,26 @@ class TVConnectionService : ConnectionService() {
          * while-in-use microphone foreground service eligibility can upgrade immediately.
          */
         fun notifyActivityResumedForCalls() {
-            if (hasActiveCalls()) {
-                ensureMicrophoneForegroundNow()
-            }
+            setHostActivityResumed(true)
+        }
+
+        fun postAnswerFullScreenLaunch(launchPendingIntent: PendingIntent) {
+            activeServiceInstance?.postAnswerFullScreenLaunchNotification(launchPendingIntent)
+        }
+
+        fun cancelAnswerFullScreenLaunch() {
+            activeServiceInstance?.cancelAnswerLaunchNotification()
         }
 
         /**
-         * Runs [action] on the main thread as soon as [ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE]
-         * is active on the service, or after [timeoutMs] as a safety fallback so answering never hangs.
+         * Runs [action] on the main thread only once BOTH the host Activity is resumed/foreground
+         * AND [ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE] is active (or after [timeoutMs]
+         * as a safety fallback so answering never hangs).
          */
-        fun runWhenMicrophoneForegroundReady(timeoutMs: Long = 1500L, action: () -> Unit) {
-            if (ensureMicrophoneForegroundNow()) {
+        fun runWhenReadyToAccept(timeoutMs: Long = 2500L, action: () -> Unit) {
+            val micActive = ensureMicrophoneForegroundNow()
+            if (isHostActivityResumed && micActive) {
+                cancelAnswerFullScreenLaunch()
                 action()
                 return
             }
@@ -95,27 +121,35 @@ class TVConnectionService : ConnectionService() {
                 if (!completed) {
                     completed = true
                     mainHandler.removeCallbacks(timeoutRunnable)
+                    cancelAnswerFullScreenLaunch()
                     action()
                 }
             }
             timeoutRunnable = Runnable {
                 if (!completed) {
                     completed = true
-                    microphoneReadyCallbacks.remove(callback)
+                    readyToAcceptCallbacks.remove(callback)
                     ensureMicrophoneForegroundNow()
-                    Log.w(TAG, "Timed out waiting ${timeoutMs}ms for microphone FGS; proceeding with accept (micFgs=$isMicrophoneForegroundActive)")
+                    cancelAnswerFullScreenLaunch()
+                    Log.w(
+                        TAG,
+                        "Timed out waiting ${timeoutMs}ms for Activity/mic FGS; proceeding with accept " +
+                            "(resumed=$isHostActivityResumed, micFgs=$isMicrophoneForegroundActive)"
+                    )
                     action()
                 }
             }
 
-            microphoneReadyCallbacks.add(callback)
+            readyToAcceptCallbacks.add(callback)
             mainHandler.postDelayed(timeoutRunnable, timeoutMs)
         }
 
-        private fun dispatchMicrophoneReadyCallbacks() {
-            if (microphoneReadyCallbacks.isEmpty()) return
-            val callbacks = ArrayList(microphoneReadyCallbacks)
-            microphoneReadyCallbacks.clear()
+        private fun dispatchReadyToAcceptCallbacksIfEligible() {
+            if (!isHostActivityResumed || !isMicrophoneForegroundActive || readyToAcceptCallbacks.isEmpty()) {
+                return
+            }
+            val callbacks = ArrayList(readyToAcceptCallbacks)
+            readyToAcceptCallbacks.clear()
             callbacks.forEach { it.invoke() }
         }
 
@@ -328,7 +362,8 @@ class TVConnectionService : ConnectionService() {
             activeServiceInstance = null
         }
         isMicrophoneForegroundActive = false
-        microphoneReadyCallbacks.clear()
+        readyToAcceptCallbacks.clear()
+        cancelAnswerLaunchNotification()
         super.onDestroy()
     }
 
@@ -972,9 +1007,52 @@ class TVConnectionService : ConnectionService() {
         }.build()
     }
 
+    private fun getOrCreateAnswerLaunchChannel(): NotificationChannel {
+        val id = "${applicationContext.packageName}_call_launch"
+        val channel = NotificationChannel(id, applicationContext.appName, NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Incoming call launch"
+            setSound(null, null)
+            enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.createNotificationChannel(channel)
+        return channel
+    }
+
+    private fun postAnswerFullScreenLaunchNotification(launchPendingIntent: PendingIntent) {
+        try {
+            val channel = getOrCreateAnswerLaunchChannel()
+            val notification = Notification.Builder(this, channel.id).apply {
+                setSmallIcon(R.drawable.ic_microphone)
+                setContentTitle(applicationContext.appName)
+                setContentText("Connecting call...")
+                setCategory(Notification.CATEGORY_CALL)
+                setOngoing(true)
+                setAutoCancel(true)
+                setContentIntent(launchPendingIntent)
+                setFullScreenIntent(launchPendingIntent, true)
+            }.build()
+            val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.notify(ANSWER_LAUNCH_NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            Log.w(TAG, "postAnswerFullScreenLaunchNotification error: $e")
+        }
+    }
+
+    private fun cancelAnswerLaunchNotification() {
+        try {
+            val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.cancel(ANSWER_LAUNCH_NOTIFICATION_ID)
+        } catch (e: Exception) {
+            Log.w(TAG, "cancelAnswerLaunchNotification error: $e")
+        }
+    }
+
     private fun cancelNotification() {
         val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.cancel(FOREGROUND_NOTIFICATION_ID)
+        cancelAnswerLaunchNotification()
     }
 
     /// Source: https://github.com/react-native-webrtc/react-native-callkeep/blob/master/android/src/main/java/io/wazo/callkeep/VoiceConnectionService.java#L295
@@ -1015,7 +1093,7 @@ class TVConnectionService : ConnectionService() {
         }
         isMicrophoneForegroundActive = micActive
         if (micActive) {
-            dispatchMicrophoneReadyCallbacks()
+            dispatchReadyToAcceptCallbacksIfEligible()
         }
         return micActive
     }
@@ -1024,7 +1102,7 @@ class TVConnectionService : ConnectionService() {
     private fun stopForegroundService() {
         Log.d(TAG, "[VoiceConnectionService] stopForegroundService")
         isMicrophoneForegroundActive = false
-        microphoneReadyCallbacks.clear()
+        readyToAcceptCallbacks.clear()
         try {
             // STOP_FOREGROUND_REMOVE is a flags value; previously the notification id (100)
             // was passed here, which is not a valid flag.

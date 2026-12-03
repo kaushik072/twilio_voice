@@ -68,17 +68,16 @@ class TVCallInviteConnection(
         isAcceptDispatched = true
         setActive()
 
-        // Try promoting foreground service synchronously first while Telecom's answer binder
-        // call is active, and also bring MainActivity to the foreground using BAL-allowed PendingIntent
-        // so Android 14+ grants while-in-use microphone eligibility if FGS promotion threw SecurityException.
-        val micFgsActive = TVConnectionService.ensureMicrophoneForegroundNow()
-        launchAppToForeground()
-
-        if (micFgsActive) {
+        if (TVConnectionService.isHostActivityResumed) {
+            TVConnectionService.ensureMicrophoneForegroundNow()
             completeAccept()
         } else {
-            Log.d(TAG, "onAnswer: waiting for MainActivity/microphone FGS before calling callInvite.accept()")
-            TVConnectionService.runWhenMicrophoneForegroundReady(1500L) {
+            // App is backgrounded or closed: launch MainActivity into foreground (via BAL-allowed
+            // PendingIntent + silent FullScreenIntent) and wait until MainActivity is RESUMED and
+            // MICROPHONE foreground service is active BEFORE calling callInvite.accept().
+            launchAppToForeground()
+            Log.d(TAG, "onAnswer: waiting for MainActivity resume + microphone FGS before calling callInvite.accept()")
+            TVConnectionService.runWhenReadyToAccept(2500L) {
                 completeAccept()
             }
         }
@@ -94,18 +93,26 @@ class TVCallInviteConnection(
                 )
             } ?: return
 
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            // Also post a silent FullScreenIntent call notification so Android 14-17 / Pixel
+            // wakes lockscreen & launches MainActivity even if direct service BAL is blocked.
+            TVConnectionService.postAnswerFullScreenLaunch(pendingIntent)
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val pendingIntent = PendingIntent.getActivity(
-                    context,
-                    0,
-                    launchIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
                 val options = ActivityOptions.makeBasic().apply {
-                    @Suppress("DEPRECATION")
-                    setPendingIntentBackgroundActivityStartMode(
+                    val mode = if (Build.VERSION.SDK_INT >= 36) {
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                    } else {
+                        @Suppress("DEPRECATION")
                         ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-                    )
+                    }
+                    setPendingIntentBackgroundActivityStartMode(mode)
                 }
                 pendingIntent.send(context, 0, null, null, null, null, options.toBundle())
             } else {
@@ -130,6 +137,7 @@ class TVCallInviteConnection(
             return
         }
         isAcceptCompleted = true
+        TVConnectionService.cancelAnswerFullScreenLaunch()
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             if (audioManager != null) {
@@ -143,8 +151,15 @@ class TVCallInviteConnection(
         } catch (e: Exception) {
             Log.w(TAG, "AudioManager pre-accept setup error: $e")
         }
-        TVConnectionService.ensureMicrophoneForegroundNow()
-        twilioCall = callInvite.accept(context, this)
+        val micFgsReady = TVConnectionService.ensureMicrophoneForegroundNow()
+        Log.d(TAG, "completeAccept: calling callInvite.accept (resumed=${TVConnectionService.isHostActivityResumed}, micFgs=$micFgsReady)")
+        twilioCall = callInvite.accept(context, this).also { call ->
+            try {
+                call.mute(false)
+            } catch (e: Exception) {
+                Log.w(TAG, "completeAccept: unmute note: $e")
+            }
+        }
         onAction?.onChange(TVNativeCallActions.ACTION_ANSWERED, Bundle().apply {
             putParcelable(TVBroadcastReceiver.EXTRA_CALL_INVITE, callInvite)
             putInt(TVBroadcastReceiver.EXTRA_CALL_DIRECTION, callDirection.id)
