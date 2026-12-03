@@ -54,6 +54,13 @@ class TVCallInviteConnection(
         setCallParameters(callParams)
     }
 
+    override fun onShowIncomingCallUi() {
+        Log.d(TAG, "onShowIncomingCallUi: displaying incoming CallStyle notification + FSI")
+        val callerName = callerDisplayName?.toString()?.takeIf { it.isNotBlank() }
+            ?: "Llamada Segura de Mega Joya"
+        TVConnectionService.showIncomingCallUi(context, callInvite.callSid, callerName)
+    }
+
     override fun onAnswer(videoState: Int) {
         Log.d(TAG, "onAnswer(videoState=$videoState) from System Telecom UI")
         onAnswer()
@@ -66,6 +73,7 @@ class TVCallInviteConnection(
             return
         }
         isAcceptDispatched = true
+        TVConnectionService.onCallAnswerStarted(callInvite.callSid, callerDisplayName?.toString())
         setActive()
 
         if (TVConnectionService.isHostActivityResumed) {
@@ -179,6 +187,7 @@ class TVCallInviteConnection(
     override fun onReject() {
         Log.d(TAG, "onReject: onReject")
         isConnectionTerminated = true
+        TVConnectionService.dismissIncomingCallUi(context, callInvite.callSid)
         super.onReject()
         callInvite.reject(context)
         // if the call was answered, then immediately rejected/ended, we need to disconnect the call also
@@ -204,6 +213,7 @@ class TVCallInviteConnection(
     fun reportMissedCall() {
         Log.i(TAG, "reportMissedCall: incoming invite cancelled by remote party before answer")
         isConnectionTerminated = true
+        TVConnectionService.dismissIncomingCallUi(context, callInvite.callSid)
         twilioCall?.disconnect()
         // Always emit EVENT_MISSED -> CallEvent.missedCall (parity with iOS, which always sends
         // "Missed Call" and gates only the OS notification). The showNotifications setting controls
@@ -257,6 +267,9 @@ open class TVCallConnection(
         this.onEvent = onEvent
         this.onAction = onAction
         audioModeIsVoip = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            connectionProperties = PROPERTY_SELF_MANAGED
+        }
         connectionCapabilities = CAPABILITY_MUTE or CAPABILITY_HOLD or CAPABILITY_SUPPORT_HOLD
     }
 
@@ -370,6 +383,7 @@ open class TVCallConnection(
         Log.d(TAG, "onConnected: onConnected")
         twilioCall = call
         setActive()
+        TVConnectionService.onCallConnectedUpdateUi(callParams?.callSid, callerDisplayName?.toString())
         refreshForegroundServiceTypes()
         onCallStateListener?.withValue(call.state)
         onEvent?.onChange(TVNativeCallEvents.EVENT_CONNECTED, Bundle().apply {

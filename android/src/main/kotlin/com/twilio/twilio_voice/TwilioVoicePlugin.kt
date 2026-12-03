@@ -79,6 +79,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
     private var accessToken: String? = null
     private var context: Context? = null
     private var activity: Activity? = null
+    private var pendingNotificationAnswerHandle: String? = null
 
     // Flag indicating whether TVBroadcastReceiver has been registered/unregistered with LocalBroadcastManager
     private var isReceiverRegistered = false
@@ -1319,12 +1320,24 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         return "$prefix$json"
     }
 
+    @SuppressLint("MissingPermission")
     private fun checkAccountConnection(context: Context): Boolean {
         var isConnected = false
         val permissionResult =
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE)
         if (permissionResult == PackageManager.PERMISSION_GRANTED) {
             telecomManager?.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        for (account in it.selfManagedPhoneAccounts) {
+                            if (account.componentName.className == TVConnectionService::class.java.name) {
+                                return true
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "checkAccountConnection: selfManagedPhoneAccounts check note: $e")
+                    }
+                }
                 val enabledAccounts: List<PhoneAccountHandle> = it.callCapablePhoneAccounts
                 for (account in enabledAccounts) {
                     if (account.componentName.className == TVConnectionService::class.java.name) {
@@ -1490,11 +1503,40 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         }
     }
 
+    private fun captureAnswerIntent(intent: Intent?) {
+        val handle = intent?.getStringExtra(TVConnectionService.EXTRA_ANSWER_CALL_HANDLE) ?: return
+        intent.removeExtra(TVConnectionService.EXTRA_ANSWER_CALL_HANDLE)
+        intent.removeExtra(TVConnectionService.EXTRA_ANSWER_REQUEST_TIMESTAMP_MS)
+        Log.d(TAG, "captureAnswerIntent: captured notification answer request for handle=$handle")
+        pendingNotificationAnswerHandle = handle
+        processPendingNotificationAnswerIfReady()
+    }
+
+    private fun processPendingNotificationAnswerIfReady() {
+        val handle = pendingNotificationAnswerHandle ?: return
+        val act = activity ?: return
+        if (!TVConnectionService.isHostActivityResumed) {
+            Log.d(TAG, "processPendingNotificationAnswerIfReady: waiting for host Activity resume (handle=$handle)")
+            return
+        }
+        pendingNotificationAnswerHandle = null
+        updateCallWindowLockscreenFlags(act, true)
+        val accepted = TVConnectionService.acceptIncomingCallFromResumedActivity(act, handle)
+        if (!accepted) {
+            Log.w(TAG, "processPendingNotificationAnswerIfReady: connection not active yet for $handle, forwarding via ACTION_ANSWER")
+            Intent(act, TVConnectionService::class.java).apply {
+                action = TVConnectionService.ACTION_ANSWER
+                putExtra(TVConnectionService.EXTRA_CALL_HANDLE, handle)
+                act.startService(this)
+            }
+        }
+    }
+
     private fun refreshForegroundServiceTypes(targetActivity: Activity?) {
         val act = targetActivity ?: return
-        val hasCalls = TVConnectionService.hasActiveCalls()
+        val hasCalls = TVConnectionService.hasActiveCalls() || pendingNotificationAnswerHandle != null
         updateCallWindowLockscreenFlags(act, hasCalls)
-        if (hasCalls && act.hasMicrophoneAccess()) {
+        if (TVConnectionService.hasActiveCalls() && act.hasMicrophoneAccess()) {
             if (!TVConnectionService.ensureMicrophoneForegroundNow()) {
                 Intent(act, TVConnectionService::class.java).apply {
                     action = TVConnectionService.ACTION_REFRESH_FOREGROUND_SERVICE_TYPES
@@ -1509,6 +1551,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
             if (resumedActivity != activity) return
             TVConnectionService.setHostActivityResumed(true)
             refreshForegroundServiceTypes(resumedActivity)
+            processPendingNotificationAnswerIfReady()
         }
 
         override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {}
@@ -1532,6 +1575,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         activityPluginBinding.addRequestPermissionsResultListener(this)
         activityPluginBinding.activity.application.registerActivityLifecycleCallbacks(activityLifecycleListener)
         registerReceiver()
+        captureAnswerIntent(activityPluginBinding.activity.intent)
         refreshForegroundServiceTypes(activity)
     }
 
@@ -1559,6 +1603,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         activityPluginBinding.addOnNewIntentListener(this)
         activityPluginBinding.activity.application.registerActivityLifecycleCallbacks(activityLifecycleListener)
         registerReceiver()
+        captureAnswerIntent(activityPluginBinding.activity.intent)
         refreshForegroundServiceTypes(activity)
     }
 
@@ -1626,6 +1671,10 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
     //region Flutter NewIntentListener
     override fun onNewIntent(intent: Intent): Boolean {
         Log.d(TAG, "onNewIntent")
+        if (intent.hasExtra(TVConnectionService.EXTRA_ANSWER_CALL_HANDLE)) {
+            captureAnswerIntent(intent)
+            return true
+        }
         return false
     }
     //endregion

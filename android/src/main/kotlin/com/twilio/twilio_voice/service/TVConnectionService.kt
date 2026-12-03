@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +17,8 @@ import android.os.Handler
 import android.os.Looper
 import android.telecom.*
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.twilio.twilio_voice.R
 import com.twilio.twilio_voice.call.TVCallInviteParametersImpl
@@ -61,9 +65,118 @@ class TVConnectionService : ConnectionService() {
             private set
 
         private const val ANSWER_LAUNCH_NOTIFICATION_ID: Int = 101
+        private const val INCOMING_CALL_NOTIFICATION_ID: Int = 102
+
+        @Volatile
+        private var incomingRingingCallSid: String? = null
+
+        @Volatile
+        private var incomingRingingCallerName: String? = null
+
+        @Volatile
+        private var activeOngoingCallSid: String? = null
+
+        @Volatile
+        private var activeOngoingCallerName: String? = null
 
         private val readyToAcceptCallbacks = ArrayList<() -> Unit>()
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun hasIncomingCallPending(callSid: String?): Boolean {
+            if (callSid.isNullOrBlank()) return getIncomingCallHandle() != null
+            val conn = getConnection(callSid) as? TVCallInviteConnection ?: return false
+            return conn.state == Connection.STATE_RINGING
+        }
+
+        fun showIncomingCallUi(ctx: Context, callSid: String, callerName: String) {
+            incomingRingingCallSid = callSid
+            incomingRingingCallerName = callerName
+            val service = activeServiceInstance
+            if (service != null) {
+                service.postIncomingCallForegroundNotification(callSid, callerName)
+            } else {
+                Log.w(TAG, "showIncomingCallUi: activeServiceInstance is null for $callSid")
+            }
+        }
+
+        fun onAnswerButtonTappedFromUi(ctx: Context, callSid: String?) {
+            val handle = callSid?.takeIf { it.isNotBlank() } ?: getIncomingCallHandle()
+            val callerName = handle?.let { getConnection(it)?.callerDisplayName?.toString() }
+                ?: incomingRingingCallerName
+            onCallAnswerStarted(handle ?: "", callerName)
+        }
+
+        fun onCallAnswerStarted(callSid: String, callerName: String?) {
+            if (incomingRingingCallSid == null || incomingRingingCallSid == callSid || callSid.isBlank()) {
+                incomingRingingCallSid = null
+                incomingRingingCallerName = null
+            }
+            if (callSid.isNotBlank()) {
+                activeOngoingCallSid = callSid
+            }
+            if (!callerName.isNullOrBlank()) {
+                activeOngoingCallerName = callerName
+            }
+            activeServiceInstance?.let { service ->
+                service.cancelIncomingCallNotification(service.applicationContext, callSid.ifBlank { null })
+                if (hasActiveCalls()) {
+                    service.tryStartForegroundService(includeMicrophone = true)
+                }
+            }
+        }
+
+        fun onCallConnectedUpdateUi(callSid: String?, callerName: String?) {
+            incomingRingingCallSid = null
+            incomingRingingCallerName = null
+            if (!callSid.isNullOrBlank()) {
+                activeOngoingCallSid = callSid
+            }
+            if (!callerName.isNullOrBlank()) {
+                activeOngoingCallerName = callerName
+            }
+            activeServiceInstance?.let { service ->
+                service.cancelIncomingCallNotification(service.applicationContext, callSid)
+                if (hasActiveCalls()) {
+                    service.tryStartForegroundService(includeMicrophone = true)
+                }
+            }
+        }
+
+        fun acceptIncomingCallFromResumedActivity(ctx: Context, callSid: String?): Boolean {
+            val handle = callSid?.takeIf { it.isNotBlank() } ?: getIncomingCallHandle() ?: run {
+                Log.w(TAG, "acceptIncomingCallFromResumedActivity: no pending incoming handle (requested=$callSid)")
+                return false
+            }
+            val conn = getConnection(handle) as? TVCallInviteConnection ?: run {
+                Log.w(TAG, "acceptIncomingCallFromResumedActivity: connection not found for $handle")
+                return false
+            }
+            onCallAnswerStarted(handle, conn.callerDisplayName?.toString())
+            ensureMicrophoneForegroundNow()
+            conn.acceptInvite()
+            return true
+        }
+
+        fun dismissIncomingCallUi(ctx: Context, callSid: String?) {
+            if (callSid.isNullOrBlank() || incomingRingingCallSid == callSid) {
+                incomingRingingCallSid = null
+                incomingRingingCallerName = null
+            }
+            val appCtx = ctx.applicationContext
+            try {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.cancel(INCOMING_CALL_NOTIFICATION_ID)
+            } catch (e: Exception) {
+                Log.w(TAG, "dismissIncomingCallUi notification cancel note: $e")
+            }
+            LocalBroadcastManager.getInstance(appCtx).sendBroadcast(
+                Intent(ACTION_DISMISS_INCOMING_UI).apply {
+                    if (!callSid.isNullOrBlank()) {
+                        putExtra(EXTRA_CALL_HANDLE, callSid)
+                    }
+                }
+            )
+        }
 
         fun setHostActivityResumed(resumed: Boolean) {
             isHostActivityResumed = resumed
@@ -215,6 +328,16 @@ class TVConnectionService : ConnectionService() {
         const val ACTION_ANSWER: String = "ACTION_ANSWER"
 
         /**
+         * Action used to reject an incoming call from notification or lockscreen UI.
+         */
+        const val ACTION_REJECT_CALL: String = "ACTION_REJECT_CALL"
+
+        /**
+         * LocalBroadcast action sent when incoming call UI should dismiss.
+         */
+        const val ACTION_DISMISS_INCOMING_UI: String = "com.twilio.twilio_voice.ACTION_DISMISS_INCOMING_UI"
+
+        /**
          * Action used to answer an incoming call connection.
          */
         const val ACTION_INCOMING_CALL: String = "ACTION_INCOMING_CALL"
@@ -260,6 +383,16 @@ class TVConnectionService : ConnectionService() {
          * Extra used to identify a call connection.
          */
         const val EXTRA_CALL_HANDLE: String = "EXTRA_CALL_HANDLE"
+
+        /**
+         * Extra carried on the host Activity launch Intent when user taps Contestar/Answer.
+         */
+        const val EXTRA_ANSWER_CALL_HANDLE: String = "EXTRA_ANSWER_CALL_HANDLE"
+
+        /**
+         * Timestamp extra distinguishing fresh notification Answer taps on reused Intents.
+         */
+        const val EXTRA_ANSWER_REQUEST_TIMESTAMP_MS: String = "EXTRA_ANSWER_REQUEST_TIMESTAMP_MS"
 
         /**
          * Extra used with [ACTION_CANCEL_CALL_INVITE] to cancel a call connection
@@ -414,6 +547,7 @@ class TVConnectionService : ConnectionService() {
                     val callHandle = cancelledCallInvite.callSid
                     val connection = getConnection(callHandle) as? TVCallInviteConnection
                     pendingCallInvites.remove(callHandle)
+                    dismissIncomingCallUi(applicationContext, callHandle)
 
                     if (connection == null) {
                         Log.w(TAG, "onStartCommand: [ACTION_CANCEL_CALL_INVITE] no connection yet for callHandle: $callHandle, cancelling the pending one")
@@ -456,7 +590,12 @@ class TVConnectionService : ConnectionService() {
                     }
 
                     val phoneAccountHandle = telecomManager.getPhoneAccountHandle(applicationContext)
-                    val phoneAccount = telecomManager.getPhoneAccount(phoneAccountHandle)
+                    var phoneAccount = telecomManager.getPhoneAccount(phoneAccountHandle)
+                    if (phoneAccount == null) {
+                        Log.w(TAG, "onStartCommand: Self-managed PhoneAccount not registered yet; registering now")
+                        telecomManager.registerPhoneAccount(applicationContext, phoneAccountHandle)
+                        phoneAccount = telecomManager.getPhoneAccount(phoneAccountHandle)
+                    }
                     if(phoneAccount == null) {
                         Log.e(TAG, "onStartCommand: PhoneAccount is null, make sure to register one with `registerPhoneAccount()`")
                         onConnectionEnded(null)
@@ -505,21 +644,36 @@ class TVConnectionService : ConnectionService() {
 
                 ACTION_ANSWER -> {
                     val callHandle = it.getStringExtra(EXTRA_CALL_HANDLE) ?: getIncomingCallHandle() ?: run {
-                        Log.e(TAG, "onStartCommand: ACTION_HANGUP is missing String EXTRA_CALL_HANDLE")
+                        Log.e(TAG, "onStartCommand: ACTION_ANSWER is missing String EXTRA_CALL_HANDLE")
                         return@let
                     }
 
                     val connection = getConnection(callHandle) ?: run {
-                        Log.e(TAG, "onStartCommand: [ACTION_HANGUP] could not find connection for callHandle: $callHandle")
+                        Log.e(TAG, "onStartCommand: [ACTION_ANSWER] could not find connection for callHandle: $callHandle")
                         return@let
                     }
 
                     if(connection is TVCallInviteConnection) {
+                        onCallAnswerStarted(callHandle, connection.callerDisplayName?.toString())
                         tryStartForegroundService(includeMicrophone = true)
                         connection.acceptInvite()
                     } else {
                         Log.e(TAG, "onStartCommand: [ACTION_ANSWER] could not find connection for callHandle: $callHandle")
                     }
+                }
+
+                ACTION_REJECT_CALL -> {
+                    val callHandle = it.getStringExtra(EXTRA_CALL_HANDLE) ?: getIncomingCallHandle()
+                    dismissIncomingCallUi(applicationContext, callHandle)
+                    if (callHandle != null) {
+                        val connection = getConnection(callHandle)
+                        if (connection is TVCallInviteConnection) {
+                            connection.rejectInvite()
+                        } else {
+                            connection?.disconnect()
+                        }
+                    }
+                    onConnectionEnded(callHandle)
                 }
 
                 ACTION_HANGUP -> {
@@ -881,7 +1035,20 @@ class TVConnectionService : ConnectionService() {
      */
     private fun onConnectionEnded(callSid: String?) {
         callSid?.let { activeConnections.remove(it) }
+        if (callSid == null || callSid == incomingRingingCallSid) {
+            dismissIncomingCallUi(applicationContext, callSid)
+        }
+        if (callSid == null || callSid == activeOngoingCallSid) {
+            activeOngoingCallSid = getActiveCallHandle()
+            if (activeOngoingCallSid == null) {
+                activeOngoingCallerName = null
+            }
+        }
         if (!hasActiveCalls()) {
+            incomingRingingCallSid = null
+            incomingRingingCallerName = null
+            activeOngoingCallSid = null
+            activeOngoingCallerName = null
             stopForegroundService()
             stopSelf()
         } else {
@@ -1049,16 +1216,229 @@ class TVConnectionService : ConnectionService() {
         }
     }
 
+    private fun getOrCreateIncomingCallChannel(): NotificationChannel {
+        val id = "${applicationContext.packageName}_incoming_calls_v2"
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val existing = notificationManager.getNotificationChannel(id)
+        if (existing != null && existing.importance >= NotificationManager.IMPORTANCE_HIGH) {
+            return existing
+        }
+        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val channel = NotificationChannel(id, "Incoming Voice Calls", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Incoming secure voice call alerts"
+            setSound(ringtoneUri, audioAttributes)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 1000, 1000)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        notificationManager.createNotificationChannel(channel)
+        return channel
+    }
+
+    private fun getOrCreateOngoingCallChannel(): NotificationChannel {
+        val id = "${applicationContext.packageName}_ongoing_calls_v2"
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val existing = notificationManager.getNotificationChannel(id)
+        if (existing != null) {
+            return existing
+        }
+        val channel = NotificationChannel(id, "Ongoing Voice Calls", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "Ongoing voice call status"
+            setSound(null, null)
+            enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        notificationManager.createNotificationChannel(channel)
+        return channel
+    }
+
+    private fun buildHostLaunchIntent(callSid: String? = null, forAnswer: Boolean = false): Intent {
+        val launchIntent = applicationContext.packageManager.getLaunchIntentForPackage(applicationContext.packageName)
+            ?: Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setPackage(applicationContext.packageName)
+            }
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        )
+        if (forAnswer && !callSid.isNullOrBlank()) {
+            launchIntent.putExtra(EXTRA_ANSWER_CALL_HANDLE, callSid)
+            launchIntent.putExtra(EXTRA_ANSWER_REQUEST_TIMESTAMP_MS, System.currentTimeMillis())
+        }
+        return launchIntent
+    }
+
+    private fun createIncomingCallNotification(callSid: String, callerName: String): Notification {
+        val channel = getOrCreateIncomingCallChannel()
+        val flag = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        val answerIntent = buildHostLaunchIntent(callSid = callSid, forAnswer = true)
+        val answerPendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            ("ans_$callSid").hashCode(),
+            answerIntent,
+            flag
+        )
+
+        val declineIntent = Intent(applicationContext, TVConnectionService::class.java).apply {
+            action = ACTION_REJECT_CALL
+            putExtra(EXTRA_CALL_HANDLE, callSid)
+        }
+        val declinePendingIntent = PendingIntent.getService(
+            applicationContext,
+            ("dec_$callSid").hashCode(),
+            declineIntent,
+            flag
+        )
+
+        val fullScreenIntent = Intent(applicationContext, TVIncomingCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION
+            putExtra(EXTRA_CALL_HANDLE, callSid)
+            putExtra(TVIncomingCallActivity.EXTRA_CALLER_NAME, callerName)
+        }
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            ("fsi_$callSid").hashCode(),
+            fullScreenIntent,
+            flag
+        )
+
+        val caller = Person.Builder()
+            .setName(callerName)
+            .setImportant(true)
+            .build()
+
+        val notification = NotificationCompat.Builder(this, channel.id).apply {
+            setSmallIcon(R.drawable.ic_microphone)
+            setCategory(NotificationCompat.CATEGORY_CALL)
+            setPriority(NotificationCompat.PRIORITY_MAX)
+            setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            setOngoing(true)
+            setAutoCancel(false)
+            setContentIntent(fullScreenPendingIntent)
+            setFullScreenIntent(fullScreenPendingIntent, true)
+            try {
+                setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, declinePendingIntent, answerPendingIntent))
+            } catch (e: Exception) {
+                Log.w(TAG, "CallStyle.forIncomingCall fallback to standard actions: $e")
+                setContentTitle(callerName)
+                setContentText("Llamada entrante segura")
+                addAction(R.drawable.ic_microphone, "Rechazar", declinePendingIntent)
+                addAction(R.drawable.ic_microphone, "Contestar", answerPendingIntent)
+            }
+        }.build()
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
+        return notification
+    }
+
+    private fun createOngoingCallNotification(callSid: String?, callerName: String?): Notification {
+        val channel = getOrCreateOngoingCallChannel()
+        val flag = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val displayCaller = callerName?.takeIf { it.isNotBlank() } ?: "Llamada Segura de Mega Joya"
+
+        val contentPendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            ("open_${callSid ?: "active"}").hashCode(),
+            buildHostLaunchIntent(),
+            flag
+        )
+        val hangupIntent = Intent(applicationContext, TVConnectionService::class.java).apply {
+            action = ACTION_HANGUP
+            if (!callSid.isNullOrBlank()) {
+                putExtra(EXTRA_CALL_HANDLE, callSid)
+            }
+        }
+        val hangupPendingIntent = PendingIntent.getService(
+            applicationContext,
+            ("hangup_${callSid ?: "active"}").hashCode(),
+            hangupIntent,
+            flag
+        )
+
+        val caller = Person.Builder()
+            .setName(displayCaller)
+            .setImportant(true)
+            .build()
+
+        return NotificationCompat.Builder(this, channel.id).apply {
+            setSmallIcon(R.drawable.ic_microphone)
+            setCategory(NotificationCompat.CATEGORY_CALL)
+            setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            setOngoing(true)
+            setOnlyAlertOnce(true)
+            setSilent(true)
+            setUsesChronometer(true)
+            setWhen(System.currentTimeMillis())
+            setContentIntent(contentPendingIntent)
+            try {
+                setStyle(NotificationCompat.CallStyle.forOngoingCall(caller, hangupPendingIntent))
+            } catch (e: Exception) {
+                Log.w(TAG, "CallStyle.forOngoingCall fallback to standard notification: $e")
+                setContentTitle(displayCaller)
+                setContentText("Llamada en curso")
+                addAction(R.drawable.ic_microphone, "Colgar", hangupPendingIntent)
+            }
+        }.build()
+    }
+
+    private fun postIncomingCallForegroundNotification(callSid: String, callerName: String) {
+        try {
+            val notification = createIncomingCallNotification(callSid, callerName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(INCOMING_CALL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+            } else {
+                startForeground(INCOMING_CALL_NOTIFICATION_ID, notification)
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(FOREGROUND_NOTIFICATION_ID)
+        } catch (e: Exception) {
+            Log.w(TAG, "postIncomingCallForegroundNotification error: $e")
+        }
+    }
+
+    private fun cancelIncomingCallNotification(ctx: Context, callSid: String?) {
+        dismissIncomingCallUi(ctx, callSid)
+    }
+
     private fun cancelNotification() {
         val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.cancel(FOREGROUND_NOTIFICATION_ID)
+        notificationManager.cancel(INCOMING_CALL_NOTIFICATION_ID)
         cancelAnswerLaunchNotification()
     }
 
     /// Source: https://github.com/react-native-webrtc/react-native-callkeep/blob/master/android/src/main/java/io/wazo/callkeep/VoiceConnectionService.java#L295
     private fun tryStartForegroundService(includeMicrophone: Boolean = true): Boolean {
-        val notification = createNotification()
-        Log.d(TAG, "[VoiceConnectionService] Starting foreground service (includeMicrophone=$includeMicrophone)")
+        val useIncomingUi = incomingRingingCallSid != null &&
+            activeConnections.values.none { it.state == Connection.STATE_ACTIVE }
+        val notifId: Int
+        val notification: Notification
+        if (useIncomingUi) {
+            notifId = INCOMING_CALL_NOTIFICATION_ID
+            notification = createIncomingCallNotification(
+                incomingRingingCallSid!!,
+                incomingRingingCallerName ?: "Llamada Segura de Mega Joya"
+            )
+        } else if (hasActiveCalls()) {
+            notifId = FOREGROUND_NOTIFICATION_ID
+            notification = createOngoingCallNotification(
+                activeOngoingCallSid ?: getActiveCallHandle(),
+                activeOngoingCallerName
+            )
+        } else {
+            notifId = FOREGROUND_NOTIFICATION_ID
+            notification = createNotification()
+        }
+
+        Log.d(TAG, "[VoiceConnectionService] Starting foreground service (notifId=$notifId, includeMicrophone=$includeMicrophone, incoming=$useIncomingUi)")
         var micActive = false
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1070,22 +1450,28 @@ class TVConnectionService : ConnectionService() {
                     serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 }
                 try {
-                    startForeground(FOREGROUND_NOTIFICATION_ID, notification, serviceTypes)
+                    startForeground(notifId, notification, serviceTypes)
                     micActive = (serviceTypes and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
                 } catch (secErr: Exception) {
                     if (serviceTypes != ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL) {
                         // Android 14+ throws SecurityException starting microphone FGS from background;
                         // fall back to phoneCall type so the foreground service stays alive.
                         Log.w(TAG, "[VoiceConnectionService] Retrying foreground service with PHONE_CALL only: $secErr")
-                        startForeground(FOREGROUND_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+                        startForeground(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
                         micActive = false
                     } else {
                         throw secErr
                     }
                 }
             } else {
-                startForeground(FOREGROUND_NOTIFICATION_ID, notification)
+                startForeground(notifId, notification)
                 micActive = includeMicrophone
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (notifId == FOREGROUND_NOTIFICATION_ID) {
+                nm.cancel(INCOMING_CALL_NOTIFICATION_ID)
+            } else {
+                nm.cancel(FOREGROUND_NOTIFICATION_ID)
             }
         } catch (e: Exception) {
             micActive = false

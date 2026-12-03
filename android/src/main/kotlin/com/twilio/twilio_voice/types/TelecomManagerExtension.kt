@@ -32,12 +32,22 @@ object TelecomManagerExtension {
      *  @param label The label for the phone account
      *  @param shortDescription The short description for the phone account
      */
+    private const val SELF_MANAGED_HANDLE_SUFFIX = "_self_managed"
+
     @RequiresPermission(value = "android.permission.READ_PHONE_STATE")
     fun TelecomManager.registerPhoneAccount(ctx: Context, phoneAccountHandle: PhoneAccountHandle) {
-        if (hasCallCapableAccount(ctx, phoneAccountHandle.componentName.className)) {
-            // phone account already registered
-            Log.d("TelecomManager", "registerPhoneAccount: phone account already re-registering.")
-//            return
+        // Remove legacy CAPABILITY_CALL_PROVIDER handle ("$appName") so Telecom cleanly uses
+        // the auto-enabled CAPABILITY_SELF_MANAGED account without duplicate/stale accounts.
+        val legacyHandle = getLegacyPhoneAccountHandle(ctx)
+        if (legacyHandle != phoneAccountHandle) {
+            try {
+                if (getPhoneAccount(legacyHandle) != null) {
+                    Log.i("TelecomManager", "Unregistering legacy CallProvider PhoneAccount: $legacyHandle")
+                    unregisterPhoneAccount(legacyHandle)
+                }
+            } catch (e: Exception) {
+                Log.w("TelecomManager", "Could not unregister legacy PhoneAccount $legacyHandle: $e")
+            }
         }
 
         val label = ctx.getString(R.string.phone_account_name).ifEmpty {
@@ -47,9 +57,10 @@ object TelecomManagerExtension {
             "Provides calling services for $label"
         }
 
-        // register phone account
+        // Self-managed VoIP calls are auto-enabled by Android Telecom (no manual Calling Accounts
+        // toggle required) and render via our app's CallStyle notifications + full-screen lockscreen UI.
         val phoneAccount = PhoneAccount.builder(phoneAccountHandle, label)
-            .setCapabilities(PhoneAccount.CAPABILITY_CALL_PROVIDER or PhoneAccount.CAPABILITY_CONNECTION_MANAGER or PhoneAccount.CAPABILITY_CALL_SUBJECT)
+            .setCapabilities(PhoneAccount.CAPABILITY_SELF_MANAGED)
             .setShortDescription(description)
             .setIcon(Icon.createWithResource(ctx, ctx.applicationInfo.icon))
             .addSupportedUriScheme(PhoneAccount.SCHEME_TEL)
@@ -190,7 +201,30 @@ object TelecomManagerExtension {
     @RequiresPermission(value = "android.permission.READ_PHONE_STATE")
     fun TelecomManager.hasCallCapableAccount(ctx: Context, name: String): Boolean {
         if (!canReadPhoneState(ctx)) return false
+        try {
+            val handle = getPhoneAccountHandle(ctx)
+            val account = getPhoneAccount(handle)
+            if (account != null && account.isEnabled && (account.capabilities and PhoneAccount.CAPABILITY_SELF_MANAGED) != 0) {
+                return true
+            }
+        } catch (e: Exception) {
+            Log.w(TVConnectionService.TAG, "hasCallCapableAccount: getPhoneAccount check note: $e")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (selfManagedPhoneAccounts.any { it.componentName.className == name }) {
+                    return true
+                }
+            } catch (e: Exception) {
+                Log.w(TVConnectionService.TAG, "hasCallCapableAccount: selfManagedPhoneAccounts check note: $e")
+            }
+        }
         return callCapablePhoneAccounts.any { it.componentName.className == name }
+    }
+
+    fun TelecomManager.getLegacyPhoneAccountHandle(ctx: Context): PhoneAccountHandle {
+        val componentName = ComponentName(ctx, TVConnectionService::class.java)
+        return PhoneAccountHandle(componentName, ctx.appName)
     }
 
     /**
@@ -199,11 +233,11 @@ object TelecomManagerExtension {
      * @return PhoneAccountHandle The phone account handle for the app
      */
     fun TelecomManager.getPhoneAccountHandle(ctx: Context): PhoneAccountHandle {
-        val appName = ctx.appName
+        val accountId = "${ctx.appName}$SELF_MANAGED_HANDLE_SUFFIX"
         val componentName = ComponentName(ctx, TVConnectionService::class.java)
 
-        Log.d(TVConnectionService.TAG, "getPhoneAccountHandle: Get PhoneAccountHandle with name: $appName, componentName: $componentName")
-        return PhoneAccountHandle(componentName, appName)
+        Log.d(TVConnectionService.TAG, "getPhoneAccountHandle: Get PhoneAccountHandle with name: $accountId, componentName: $componentName")
+        return PhoneAccountHandle(componentName, accountId)
     }
 
     /**
