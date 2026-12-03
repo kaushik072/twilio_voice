@@ -11,6 +11,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.telecom.CallAudioState
 import android.telecom.Connection
 import android.telecom.PhoneAccountHandle
@@ -126,6 +128,16 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
 
     // Provides a mapping of permission to result handler for when the permission is granted or denied via the PluginRegistry, then responds via future to the Flutter side
     private val permissionResultHandler: MutableMap<Int, (Boolean) -> Unit> = mutableMapOf()
+
+    private data class PendingPermissionRequest(
+        val permission: String,
+        var retryCount: Int = 0,
+        var requestedAtMs: Long = 0L,
+    )
+
+    private val pendingPermissionRequests: MutableMap<Int, PendingPermissionRequest> = mutableMapOf()
+    private val permissionRetryHandler = Handler(Looper.getMainLooper())
+    private val MAX_PERMISSION_DIALOG_RETRIES = 20
 
     private fun register(
         messenger: BinaryMessenger,
@@ -252,10 +264,22 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
     ): Boolean {
         Log.d(TAG, "onRequestPermissionsResult: $requestCode")
 
+        val pendingReq = pendingPermissionRequests[requestCode]
+        if (permissions.isEmpty() && grantResults.isEmpty() && pendingReq != null && pendingReq.retryCount < MAX_PERMISSION_DIALOG_RETRIES) {
+            // Android immediately cancels a permission request with empty arrays when another
+            // permission dialog (such as POST_NOTIFICATIONS from FirebaseMessaging) is already open.
+            // Retry shortly so every prompt is actually shown to the user in sequence.
+            val nextRetry = pendingReq.retryCount + 1
+            Log.d(TAG, "Permission request $requestCode interrupted by active dialog; retrying ($nextRetry/$MAX_PERMISSION_DIALOG_RETRIES)")
+            permissionRetryHandler.postDelayed({
+                dispatchRequestPermissions(pendingReq.permission, requestCode, nextRetry)
+            }, 500L)
+            return true
+        }
+
+        val hadHandler = permissionResultHandler.containsKey(requestCode) || pendingReq != null
+        pendingPermissionRequests.remove(requestCode)
         permissionResultHandler.remove(requestCode)?.let { handler ->
-            // Empty arrays mean the request was cancelled by the system (e.g. interaction
-            // interrupted) — treat as denied rather than leaking the handler, which would
-            // leave the awaiting Dart Future hanging.
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             handler(granted)
         }
@@ -337,7 +361,14 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
                 logEventPermission("Manage Calls", false)
             }
         }
-        return true
+        return hadHandler || requestCode in setOf(
+            REQUEST_CODE_MICROPHONE,
+            REQUEST_CODE_CALL_PHONE,
+            REQUEST_CODE_READ_PHONE_NUMBERS,
+            REQUEST_CODE_READ_PHONE_STATE,
+            REQUEST_CODE_MICROPHONE_FOREGROUND,
+            REQUEST_CODE_MANAGE_CALLS,
+        )
     }
     //endregion
 
@@ -1500,8 +1531,17 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
         refreshForegroundServiceTypes(activity)
     }
 
+    private fun clearPendingPermissions() {
+        permissionRetryHandler.removeCallbacksAndMessages(null)
+        pendingPermissionRequests.clear()
+        val handlers = permissionResultHandler.values.toList()
+        permissionResultHandler.clear()
+        handlers.forEach { it.invoke(false) }
+    }
+
     override fun onDetachedFromActivityForConfigChanges() {
         Log.d(TAG, "onDetachedFromActivityForConfigChanges")
+        clearPendingPermissions()
         unregisterReceiver()
         activity?.application?.unregisterActivityLifecycleCallbacks(activityLifecycleListener)
         activity = null
@@ -1519,6 +1559,7 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
 
     override fun onDetachedFromActivity() {
         Log.d(TAG, "onDetachedFromActivity")
+        clearPendingPermissions()
         unregisterReceiver()
         activity?.application?.unregisterActivityLifecycleCallbacks(activityLifecycleListener)
         activity = null
@@ -1820,20 +1861,43 @@ class TwilioVoicePlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamH
             val dismissListener = DialogInterface.OnDismissListener { _: DialogInterface? ->
                 if (proceedClicked) {
                     logEvent("Request" + permissionName + "Access")
-                    ActivityCompat.requestPermissions(
-                        activity!!, arrayOf(manifestPermission), requestCode
-                    )
+                    dispatchRequestPermissions(manifestPermission, requestCode)
                 } else {
                     // Cancelled or dismissed without proceeding: complete the pending result
                     // as denied instead of leaving the Dart Future hanging.
                     logEvent("Request" + permissionName + "AccessDismissed")
+                    pendingPermissionRequests.remove(requestCode)
                     permissionResultHandler.remove(requestCode)?.invoke(false)
                 }
             }
             showPermissionRationaleDialog(activity!!, "$permissionName Permissions", description, clickListener, dismissListener)
         } else {
-            ActivityCompat.requestPermissions(activity!!, arrayOf(manifestPermission), requestCode)
+            dispatchRequestPermissions(manifestPermission, requestCode)
         }
+    }
+
+    private fun dispatchRequestPermissions(
+        manifestPermission: String,
+        requestCode: Int,
+        retryCount: Int = 0,
+    ) {
+        val act = activity
+        if (act == null) {
+            pendingPermissionRequests.remove(requestCode)
+            permissionResultHandler.remove(requestCode)?.invoke(false)
+            return
+        }
+        if (act.checkPermission(manifestPermission)) {
+            pendingPermissionRequests.remove(requestCode)
+            permissionResultHandler.remove(requestCode)?.invoke(true)
+            return
+        }
+        pendingPermissionRequests[requestCode] = PendingPermissionRequest(
+            permission = manifestPermission,
+            retryCount = retryCount,
+            requestedAtMs = System.currentTimeMillis(),
+        )
+        ActivityCompat.requestPermissions(act, arrayOf(manifestPermission), requestCode)
     }
 
     private fun showPermissionRationaleDialog(
